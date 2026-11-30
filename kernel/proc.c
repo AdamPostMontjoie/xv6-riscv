@@ -13,7 +13,6 @@ struct proc proc[NPROC];
 #define NQUEUE 3
 
 // MLFQ timing in timer ticks (about 0.1 seconds per tick).
-#define TIME_QUANTUM   1  // Maximum ticks per turn, at any queue level.
 #define Q0_ALLOTMENT   2  // Total CPU ticks before moving from Q0 to Q1.
 #define Q1_ALLOTMENT   4  // Total CPU ticks before moving from Q1 to Q2.
 #define BOOST_INTERVAL 50 // Ticks between global priority boosts.
@@ -31,8 +30,8 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+void interval_boost(void);
 
-// On one CPU, callers must keep interrupts disabled during queue operations.
 int
 queue_empty(int level)
 {
@@ -333,6 +332,7 @@ userinit(void)
   p->cwd = namei("/");
 
   setstate(p, RUNNABLE);
+  enqueue(p->level, p);
 
   release(&p->lock);
 }
@@ -406,6 +406,7 @@ kfork(void)
 
   acquire(&np->lock);
   setstate(np, RUNNABLE);
+  enqueue(np->level, np);
   release(&np->lock);
 
   return pid;
@@ -583,6 +584,8 @@ scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
+  int level;
+  uint last_boost = 0;
 
   c->proc = 0;
   for (;;) {
@@ -594,8 +597,17 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    if ((uint)(ticks - last_boost) >= BOOST_INTERVAL) {
+      interval_boost();
+      last_boost = ticks;
+    }
+
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    // Select one process from the highest-priority nonempty queue.
+    for (level = 0; level < NQUEUE; level++) {
+      if (queue_empty(level))
+        continue;
+      p = dequeue(level);
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
@@ -611,14 +623,71 @@ scheduler(void)
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
+        // A yielded process is ready again; sleepers and zombies stay out.
+        if (p->state == RUNNABLE)
+          enqueue(p->level, p);
         found = 1;
       }
       release(&p->lock);
+      break;
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+  }
+}
+
+void
+proc_tick(void)
+{
+  struct proc *p = myproc();
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  if (p->state == RUNNING && p->level < NQUEUE - 1) {
+    p->ticks_used++;
+    if ((p->level == 0 && p->ticks_used >= Q0_ALLOTMENT) ||
+        (p->level == 1 && p->ticks_used >= Q1_ALLOTMENT)) {
+      p->level++;
+      p->ticks_used = 0;
+    }
+  }
+  release(&p->lock);
+}
+
+void
+interval_boost(void)
+{
+  struct proc *p;
+  int level;
+  int count = queue_count[0];
+
+  // Sleeping processes receive the new priority without becoming runnable.
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == SLEEPING) {
+      p->level = 0;
+      p->ticks_used = 0;
+    }
+    release(&p->lock);
+  }
+
+  // Preserve FIFO order while moving the lowest queue first.
+  for (level = NQUEUE - 1; level > 0; level--) {
+    while (!queue_empty(level)) {
+      p = dequeue(level);
+      enqueue(0, p);
+    }
+  }
+
+  // Put the original Q0 entries behind the boosted processes.
+  while (count > 0) {
+    p = dequeue(0);
+    enqueue(0, p);
+    count--;
   }
 }
 
@@ -741,6 +810,7 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         setstate(p, RUNNABLE);
+        enqueue(p->level, p);
       }
     }
     release(&p->lock);
@@ -765,6 +835,7 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         setstate(p, RUNNABLE);
+        enqueue(p->level, p);
       }
       release(&p->lock);
       return 0;
