@@ -10,6 +10,20 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+#define NQUEUE 3
+
+// MLFQ timing in timer ticks (about 0.1 seconds per tick).
+#define TIME_QUANTUM   1  // Maximum ticks per turn, at any queue level.
+#define Q0_ALLOTMENT   2  // Total CPU ticks before moving from Q0 to Q1.
+#define Q1_ALLOTMENT   4  // Total CPU ticks before moving from Q1 to Q2.
+#define BOOST_INTERVAL 50 // Ticks between global priority boosts.
+
+// Ready queues hold pointers to entries in the process table.
+static struct proc *ready_queues[NQUEUE][NPROC];
+static struct proc **queue_first[NQUEUE]; // Next slot to remove.
+static struct proc **queue_last[NQUEUE];  // Next slot to fill.
+static int queue_count[NQUEUE];
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -17,6 +31,49 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+
+// On one CPU, callers must keep interrupts disabled during queue operations.
+int
+queue_empty(int level)
+{
+  if (level < 0 || level >= NQUEUE)
+    panic("queue_empty: level");
+  return queue_count[level] == 0;
+}
+
+void
+enqueue(int level, struct proc *p)
+{
+  if (level < 0 || level >= NQUEUE)
+    panic("enqueue: level");
+  if (p == 0)
+    panic("enqueue: null");
+  if (queue_count[level] == NPROC)
+    panic("enqueue: full");
+
+  *queue_last[level] = p;
+  queue_last[level]++;
+  if (queue_last[level] == &ready_queues[level][NPROC])
+    queue_last[level] = ready_queues[level];
+  queue_count[level]++;
+}
+
+struct proc *
+dequeue(int level)
+{
+  struct proc *p;
+
+  if (queue_empty(level))
+    return 0;
+
+  p = *queue_first[level];
+  *queue_first[level] = 0;
+  queue_first[level]++;
+  if (queue_first[level] == &ready_queues[level][NPROC])
+    queue_first[level] = ready_queues[level];
+  queue_count[level]--;
+  return p;
+}
 
 static void
 setstate(struct proc *p, enum procstate state)
@@ -80,9 +137,15 @@ void
 procinit(void)
 {
   struct proc *p;
+  int i;
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  for (i = 0; i < NQUEUE; i++) {
+    queue_first[i] = ready_queues[i];
+    queue_last[i] = ready_queues[i];
+    queue_count[i] = 0;
+  }
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -159,6 +222,10 @@ found:
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = r_time();
   p->has_started = 0;
+  
+  //initialize queue information
+  p->level = 0;
+  p->ticks_used = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -203,6 +270,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   memset(&p->stats, 0, sizeof(p->stats));
+  p->ticks_used = 0;
+  p->level = 0;
   p->last_transition = 0;
   p->has_started = 0;
   p->state = UNUSED;
