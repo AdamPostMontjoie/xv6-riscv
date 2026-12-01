@@ -603,13 +603,18 @@ scheduler(void)
     }
 
     int found = 0;
-    // Select one process from the highest-priority nonempty queue.
+    // Pick the highest nonempty queue.
     for (level = 0; level < NQUEUE; level++) {
       if (queue_empty(level))
         continue;
       p = dequeue(level);
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
+        // Count lower-priority processes at the first run.
+        if (!p->has_started) {
+          for (int lower = p->level + 1; lower < NQUEUE; lower++)
+            p->stats.lower_ready_at_first_run += queue_count[lower];
+        }
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
@@ -623,7 +628,7 @@ scheduler(void)
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
-        // A yielded process is ready again; sleepers and zombies stay out.
+        // Put runnable processes back in their queue.
         if (p->state == RUNNABLE)
           enqueue(p->level, p);
         found = 1;
@@ -638,6 +643,7 @@ scheduler(void)
   }
 }
 
+// Update CPU usage and priority on each timer tick.
 void
 proc_tick(void)
 {
@@ -647,17 +653,22 @@ proc_tick(void)
     return;
 
   acquire(&p->lock);
-  if (p->state == RUNNING && p->level < NQUEUE - 1) {
-    p->ticks_used++;
-    if ((p->level == 0 && p->ticks_used >= Q0_ALLOTMENT) ||
-        (p->level == 1 && p->ticks_used >= Q1_ALLOTMENT)) {
-      p->level++;
-      p->ticks_used = 0;
+  if (p->state == RUNNING) {
+    p->stats.queue_ticks[p->level]++;
+    if (p->level < NQUEUE - 1) {
+      p->ticks_used++;
+      if ((p->level == 0 && p->ticks_used >= Q0_ALLOTMENT) ||
+          (p->level == 1 && p->ticks_used >= Q1_ALLOTMENT)) {
+        p->stats.demotions[p->level]++;
+        p->level++;
+        p->ticks_used = 0;
+      }
     }
   }
   release(&p->lock);
 }
 
+// Reset priorities and move ready processes to Q0.
 void
 interval_boost(void)
 {
@@ -665,17 +676,17 @@ interval_boost(void)
   int level;
   int count = queue_count[0];
 
-  // Sleeping processes receive the new priority without becoming runnable.
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
     if (p->state == RUNNABLE || p->state == SLEEPING) {
+      p->stats.boosts++;
       p->level = 0;
       p->ticks_used = 0;
     }
     release(&p->lock);
   }
 
-  // Preserve FIFO order while moving the lowest queue first.
+  // Move the lowest queue first.
   for (level = NQUEUE - 1; level > 0; level--) {
     while (!queue_empty(level)) {
       p = dequeue(level);
@@ -683,7 +694,7 @@ interval_boost(void)
     }
   }
 
-  // Put the original Q0 entries behind the boosted processes.
+  // Move the old Q0 entries to the back.
   while (count > 0) {
     p = dequeue(0);
     enqueue(0, p);
