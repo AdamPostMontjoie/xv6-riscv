@@ -28,7 +28,9 @@ cpu_for_ticks(uint duration)
 static void
 print_stats(int pid, struct proc_stats *stats)
 {
-  printf("%d %ld %ld %ld %ld | %ld %ld %ld | %ld %ld | %ld %ld\n", pid,
+  printf("PID %d: CPU=%ld WAIT=%ld RESPONSE=%ld DISPATCHES=%ld\n"
+         "  Queue ticks: Q0=%ld Q1=%ld Q2=%ld; demotions: Q0->Q1=%ld Q1->Q2=%ld\n"
+         "  Resets=%ld; lower-priority ready at first run=%ld\n", pid,
          stats->running_time, stats->waiting_time, stats->response_time,
          stats->dispatches, stats->queue_ticks[0], stats->queue_ticks[1],
          stats->queue_ticks[2], stats->demotions[0], stats->demotions[1],
@@ -47,7 +49,6 @@ collect(int start, int children, int pids[], struct proc_stats stats[])
   int pid;
   int elapsed;
 
-  printf("PID CPU WAIT RESP DISP | Q0 Q1 Q2 | D0 D1 | BOOST LOW\n");
   for (i = 0; i < children; i++) {
     pid = waitstats(&finished);
     if (pid < 0) {
