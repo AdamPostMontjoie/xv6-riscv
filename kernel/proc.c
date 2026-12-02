@@ -10,6 +10,19 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+#define NQUEUE 3
+
+// MLFQ timing in timer ticks (about 0.1 seconds per tick).
+#define Q0_ALLOTMENT   2  // Total CPU ticks before moving from Q0 to Q1.
+#define Q1_ALLOTMENT   4  // Total CPU ticks before moving from Q1 to Q2.
+#define BOOST_INTERVAL 50 // Ticks between global priority boosts.
+
+// Ready queues hold pointers to entries in the process table.
+static struct proc *ready_queues[NQUEUE][NPROC];
+static struct proc **queue_first[NQUEUE]; // Next slot to remove.
+static struct proc **queue_last[NQUEUE];  // Next slot to fill.
+static int queue_count[NQUEUE];
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -17,6 +30,49 @@ struct spinlock pid_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
+void interval_boost(void);
+
+int
+queue_empty(int level)
+{
+  if (level < 0 || level >= NQUEUE)
+    panic("queue_empty: level");
+  return queue_count[level] == 0;
+}
+
+void
+enqueue(int level, struct proc *p)
+{
+  if (level < 0 || level >= NQUEUE)
+    panic("enqueue: level");
+  if (p == 0)
+    panic("enqueue: null");
+  if (queue_count[level] == NPROC)
+    panic("enqueue: full");
+
+  *queue_last[level] = p;
+  queue_last[level]++;
+  if (queue_last[level] == &ready_queues[level][NPROC])
+    queue_last[level] = ready_queues[level];
+  queue_count[level]++;
+}
+
+struct proc *
+dequeue(int level)
+{
+  struct proc *p;
+
+  if (queue_empty(level))
+    return 0;
+
+  p = *queue_first[level];
+  *queue_first[level] = 0;
+  queue_first[level]++;
+  if (queue_first[level] == &ready_queues[level][NPROC])
+    queue_first[level] = ready_queues[level];
+  queue_count[level]--;
+  return p;
+}
 
 static void
 setstate(struct proc *p, enum procstate state)
@@ -80,9 +136,15 @@ void
 procinit(void)
 {
   struct proc *p;
+  int i;
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  for (i = 0; i < NQUEUE; i++) {
+    queue_first[i] = ready_queues[i];
+    queue_last[i] = ready_queues[i];
+    queue_count[i] = 0;
+  }
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -159,6 +221,10 @@ found:
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = r_time();
   p->has_started = 0;
+  
+  //initialize queue information
+  p->level = 0;
+  p->ticks_used = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -203,6 +269,8 @@ freeproc(struct proc *p)
   p->killed = 0;
   p->xstate = 0;
   memset(&p->stats, 0, sizeof(p->stats));
+  p->ticks_used = 0;
+  p->level = 0;
   p->last_transition = 0;
   p->has_started = 0;
   p->state = UNUSED;
@@ -264,6 +332,7 @@ userinit(void)
   p->cwd = namei("/");
 
   setstate(p, RUNNABLE);
+  enqueue(p->level, p);
 
   release(&p->lock);
 }
@@ -337,6 +406,7 @@ kfork(void)
 
   acquire(&np->lock);
   setstate(np, RUNNABLE);
+  enqueue(np->level, np);
   release(&np->lock);
 
   return pid;
@@ -514,6 +584,8 @@ scheduler(void)
 {
   struct proc *p;
   struct cpu *c = mycpu();
+  int level;
+  uint last_boost = 0;
 
   c->proc = 0;
   for (;;) {
@@ -525,10 +597,24 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    if ((uint)(ticks - last_boost) >= BOOST_INTERVAL) {
+      interval_boost();
+      last_boost = ticks;
+    }
+
     int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    // Pick the highest nonempty queue.
+    for (level = 0; level < NQUEUE; level++) {
+      if (queue_empty(level))
+        continue;
+      p = dequeue(level);
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
+        // Count lower-priority processes at the first run.
+        if (!p->has_started) {
+          for (int lower = p->level + 1; lower < NQUEUE; lower++)
+            p->stats.lower_ready_at_first_run += queue_count[lower];
+        }
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
@@ -542,14 +628,77 @@ scheduler(void)
         // Process is done running for now.
         // It should have changed its p->state before coming back.
         c->proc = 0;
+        // Put runnable processes back in their queue.
+        if (p->state == RUNNABLE)
+          enqueue(p->level, p);
         found = 1;
       }
       release(&p->lock);
+      break;
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+  }
+}
+
+// Update CPU usage and priority on each timer tick.
+void
+proc_tick(void)
+{
+  struct proc *p = myproc();
+
+  if (p == 0)
+    return;
+
+  acquire(&p->lock);
+  if (p->state == RUNNING) {
+    p->stats.queue_ticks[p->level]++;
+    if (p->level < NQUEUE - 1) {
+      p->ticks_used++;
+      if ((p->level == 0 && p->ticks_used >= Q0_ALLOTMENT) ||
+          (p->level == 1 && p->ticks_used >= Q1_ALLOTMENT)) {
+        p->stats.demotions[p->level]++;
+        p->level++;
+        p->ticks_used = 0;
+      }
+    }
+  }
+  release(&p->lock);
+}
+
+// Reset priorities and move ready processes to Q0.
+void
+interval_boost(void)
+{
+  struct proc *p;
+  int level;
+  int count = queue_count[0];
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == SLEEPING) {
+      p->stats.boosts++;
+      p->level = 0;
+      p->ticks_used = 0;
+    }
+    release(&p->lock);
+  }
+
+  // Move the lowest queue first.
+  for (level = NQUEUE - 1; level > 0; level--) {
+    while (!queue_empty(level)) {
+      p = dequeue(level);
+      enqueue(0, p);
+    }
+  }
+
+  // Move the old Q0 entries to the back.
+  while (count > 0) {
+    p = dequeue(0);
+    enqueue(0, p);
+    count--;
   }
 }
 
@@ -672,6 +821,7 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         setstate(p, RUNNABLE);
+        enqueue(p->level, p);
       }
     }
     release(&p->lock);
@@ -696,6 +846,7 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         setstate(p, RUNNABLE);
+        enqueue(p->level, p);
       }
       release(&p->lock);
       return 0;

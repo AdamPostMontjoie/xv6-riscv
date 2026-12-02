@@ -8,4 +8,8 @@ struct proc_stats {
   uint64 waiting_time;
   uint64 sleeping_time;
   uint64 dispatches;
+  uint64 queue_ticks[3];
+  uint64 demotions[2];
+  uint64 boosts;
+  uint64 lower_ready_at_first_run;
 };
