@@ -92,6 +92,7 @@ struct proc {
   int pid;              // Process ID
   struct proc_stats stats;
   uint64 last_transition;
+  uint64 vruntime;
   int has_started;
 
   // wait_lock must be held when using this:
