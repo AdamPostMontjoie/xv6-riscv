@@ -12,9 +12,6 @@ struct proc proc[NPROC];
 
 struct proc *initproc;
 
-static uint64 min_vruntime;
-static struct spinlock min_vruntime_lock;
-
 int nextpid = 1;
 struct spinlock pid_lock;
 
@@ -27,22 +24,15 @@ setstate(struct proc *p, enum procstate state)
   uint64 now = r_time();
   uint64 elapsed = now - p->last_transition;
 
-  if (p->state == RUNNING) {
+  if (p->state == RUNNING)
     p->stats.running_time += elapsed;
-    p->vruntime += elapsed;
-  } else if (p->state == RUNNABLE)
+  else if (p->state == RUNNABLE)
     p->stats.waiting_time += elapsed;
   else if (p->state == SLEEPING)
     p->stats.sleeping_time += elapsed;
 
-  if (state == RUNNABLE) {
-    acquire(&min_vruntime_lock);
-    if (p->state == USED || p->vruntime < min_vruntime)
-      p->vruntime = min_vruntime;
-    release(&min_vruntime_lock);
-    if (p->stats.arrival_time == 0)
-      p->stats.arrival_time = now;
-  }
+  if (state == RUNNABLE && p->stats.arrival_time == 0)
+    p->stats.arrival_time = now;
   if (state == RUNNING) {
     p->stats.dispatches++;
     if (!p->has_started) {
@@ -93,7 +83,6 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
-  initlock(&min_vruntime_lock, "min_vruntime");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -169,7 +158,6 @@ found:
   p->state = USED;
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = r_time();
-  p->vruntime = 0;
   p->has_started = 0;
 
   // Allocate a trapframe page.
@@ -216,7 +204,6 @@ freeproc(struct proc *p)
   p->xstate = 0;
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = 0;
-  p->vruntime = 0;
   p->has_started = 0;
   p->state = UNUSED;
 }
@@ -525,7 +512,7 @@ kwaitstats(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p, *best;
+  struct proc *p;
   struct cpu *c = mycpu();
 
   c->proc = 0;
@@ -538,34 +525,31 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    best = 0;
-    uint64 lowest = (uint64)-1;
+    int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if (p->state == RUNNABLE && p->vruntime < lowest) {
-        lowest = p->vruntime;
-        best = p;
+      if (p->state == RUNNABLE) {
+        // Switch to chosen process.  It is the process's job
+        // to release its lock and then reacquire it
+        // before jumping back to us.
+        setstate(p, RUNNING);
+        c->proc = p;
+        swtch(&c->context, &p->context);
+
+        // Don't re-enable interrupts on release.
+        mycpu()->intena = 0;
+
+        // Process is done running for now.
+        // It should have changed its p->state before coming back.
+        c->proc = 0;
+        found = 1;
       }
       release(&p->lock);
     }
-    if (best == 0) {
+    if (found == 0) {
+      // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
-      continue;
     }
-
-    acquire(&min_vruntime_lock);
-    if (lowest > min_vruntime)
-      min_vruntime = lowest;
-    release(&min_vruntime_lock);
-    acquire(&best->lock);
-    if (best->state == RUNNABLE) {
-      setstate(best, RUNNING);
-      c->proc = best;
-      swtch(&c->context, &best->context);
-      mycpu()->intena = 0;
-      c->proc = 0;
-    }
-    release(&best->lock);
   }
 }
 
