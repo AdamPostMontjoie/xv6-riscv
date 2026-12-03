@@ -44,7 +44,6 @@ sys_waitstats(void)
   return kwaitstats(p);
 }
 
-// settickets(n): give the calling process n lottery tickets.
 uint64
 sys_settickets(void)
 {
