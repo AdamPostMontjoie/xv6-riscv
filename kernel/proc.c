@@ -36,6 +36,7 @@ setstate(struct proc *p, enum procstate state)
     p->stats.sleeping_time += elapsed;
 
   if (state == RUNNABLE) {
+    // Sleep shouldn't let a process bank unlimited CPU time.
     acquire(&min_vruntime_lock);
     if (p->state == USED || p->vruntime < min_vruntime)
       p->vruntime = min_vruntime;
@@ -538,6 +539,7 @@ scheduler(void)
     intr_on();
     intr_off();
 
+    // The process table is small enough to scan instead of keeping a tree.
     best = 0;
     uint64 lowest = (uint64)-1;
     for (p = proc; p < &proc[NPROC]; p++) {
@@ -559,6 +561,7 @@ scheduler(void)
     release(&min_vruntime_lock);
     acquire(&best->lock);
     if (best->state == RUNNABLE) {
+      // The process releases its lock when it starts running.
       setstate(best, RUNNING);
       c->proc = best;
       swtch(&c->context, &best->context);
