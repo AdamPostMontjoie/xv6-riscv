@@ -1,20 +1,13 @@
-// lotterytest: show that the lottery scheduler gives each process a
-// share of the CPU proportional to its number of tickets.
+// lotterytest: checks that each process gets CPU time
+// proportional to its tickets.
 //
 // Usage:
-//   lotterytest                  run the default experiments
-//   lotterytest W t1 t2 ...      run one experiment for W ticks with
-//                                children holding t1, t2, ... tickets
+//   lotterytest               default experiments
+//   lotterytest W t1 t2 ...   one run of W ticks with tickets t1, t2, ...
 //
-// Each experiment forks one CPU-bound child per ticket value. The
-// children wait on a pipe so they all start at the same time, call
-// settickets() and then spin forever. The parent lets them compete for
-// a fixed window of timer ticks, kills them, and reads each child's
-// measured CPU time with waitstats() (Milestone 2 infrastructure).
-// It then prints the measured CPU share next to the expected share
-// tickets / total tickets.
-//
-// Run with one CPU:  make qemu CPUS=1
+// Forks one spinning child per ticket value, lets them run for W ticks,
+// kills them, and compares each child's CPU time (from waitstats)
+// with its expected share. Run with: make qemu CPUS=1
 
 #include "kernel/types.h"
 #include "kernel/stat.h"
@@ -22,11 +15,11 @@
 #include "user/user.h"
 
 #define MAXCHILD 8
-#define PARENT_TICKETS 1000 // parent wakes promptly to end the window
+#define PARENT_TICKETS 1000 // so the parent wakes up on time to end the run
 
 static volatile uint64 sink;
 
-// Burn CPU until killed.
+// burn CPU until killed
 static void
 spin(void)
 {
@@ -35,7 +28,7 @@ spin(void)
     sink += i++;
 }
 
-// Print x / 10 with one decimal place, e.g. 503 -> "50.3".
+// print x/10 with one decimal, e.g. 503 -> 50.3 (no floats in xv6 printf)
 static void
 print_tenths(uint64 x)
 {
@@ -74,14 +67,14 @@ experiment(int window, int n, int *tickets)
         printf("settickets(%d) failed\n", tickets[i]);
         exit(1);
       }
-      // Wait for the start signal (parent closes the pipe).
+      // wait until the parent closes the pipe so all children start together
       read(fds[0], &c, 1);
       close(fds[0]);
       spin();
     }
   }
 
-  // Start every child at once, then let them compete.
+  // closing the pipe starts every child at once
   close(fds[0]);
   close(fds[1]);
   pause(window);
@@ -89,7 +82,7 @@ experiment(int window, int n, int *tickets)
   for (i = 0; i < n; i++)
     kill(pids[i]);
 
-  // Collect the CPU time of every child.
+  // collect each child's CPU time
   for (i = 0; i < n; i++) {
     struct proc_stats st;
     int pid = waitstats(&st);
@@ -122,8 +115,8 @@ experiment(int window, int n, int *tickets)
     printf("\n");
   }
 
-  // CPU time of each child relative to the child with the fewest
-  // tickets, so a 3:2:1 allocation should print roughly 3.0 : 2.0 : 1.0.
+  // CPU time relative to the child with the fewest tickets
+  // (3:2:1 tickets should print about 3.0 2.0 1.0)
   int min = 0;
   for (i = 1; i < n; i++)
     if (tickets[i] < tickets[min])

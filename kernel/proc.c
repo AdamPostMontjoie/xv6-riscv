@@ -329,7 +329,7 @@ kfork(void)
 
   safestrcpy(np->name, p->name, sizeof(p->name));
 
-  // A child starts with the same number of lottery tickets as its parent.
+  // child inherits the parent's tickets
   np->tickets = p->tickets;
 
   pid = np->pid;
@@ -507,8 +507,7 @@ kwaitstats(uint64 addr)
   }
 }
 
-// Set the number of lottery tickets of the calling process.
-// Returns 0 on success, -1 if n is out of range.
+// settickets(n): set the caller's tickets. Returns -1 if n is out of range.
 int
 ksettickets(int n)
 {
@@ -522,10 +521,8 @@ ksettickets(int n)
   return 0;
 }
 
-// Pseudo-random number generator for the lottery (xorshift64).
-// A fixed seed makes test runs reproducible. Only the scheduler
-// calls it; on a multi-CPU run two CPUs may race on the state,
-// which only perturbs the random sequence and is harmless.
+// xorshift64 random number generator.
+// Fixed seed so test results are repeatable.
 static uint64 lottery_state = 0x2545F4914F6CDD1DULL;
 
 static uint64
@@ -539,21 +536,9 @@ lottery_rand(void)
   return x;
 }
 
-// Per-CPU process scheduler: lottery scheduling.
-// Each CPU calls scheduler() after setting itself up.
-// Scheduler never returns.  It loops, doing:
-//  - add up the tickets of all RUNNABLE processes.
-//  - draw a random winning ticket in [0, total).
-//  - walk the process table again, keeping a running sum of
-//    tickets; the RUNNABLE process whose range contains the
-//    winning ticket is the one that runs.
-//  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler (at the latest on the
-//    next timer interrupt, i.e. after one time slice).
-// A process with t tickets therefore wins each draw with
-// probability t / total, so over many time slices its CPU share
-// is proportional to its tickets.
+// Lottery scheduler: add up the tickets of RUNNABLE procs,
+// draw a random ticket, and run the proc that owns it.
+// A proc with t tickets wins with probability t / total.
 void
 scheduler(void)
 {
@@ -562,15 +547,11 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+    // briefly enable interrupts so devices can wake up waiting procs
     intr_on();
     intr_off();
 
-    // Pass 1: count the tickets held by runnable processes.
+    // Pass 1: total tickets of all RUNNABLE procs.
     uint64 total = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -580,24 +561,23 @@ scheduler(void)
     }
 
     if (total == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+      // nothing to run: wait for an interrupt
       asm volatile("wfi");
       continue;
     }
 
-    // Draw the winning ticket.
+    // pick a winning ticket from 0 to total-1
     uint64 winner = lottery_rand() % total;
 
-    // Pass 2: find the process that holds the winning ticket.
+    // Pass 2: the first proc whose running total passes
+    // the winner owns that ticket (e.g. 30/20/10 -> 0-29, 30-49, 50-59).
     uint64 counter = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         counter += p->tickets;
         if (counter > winner) {
-          // Switch to chosen process.  It is the process's job
-          // to release its lock and then reacquire it
-          // before jumping back to us.
+          // run the winner until it gives up the CPU
           setstate(p, RUNNING);
           c->proc = p;
           swtch(&c->context, &p->context);
@@ -605,17 +585,15 @@ scheduler(void)
           // Don't re-enable interrupts on release.
           mycpu()->intena = 0;
 
-          // Process is done running for now.
-          // It should have changed its p->state before coming back.
+          // process is done running for now
           c->proc = 0;
-          release(&p->lock);
+          release(&p->lock); // release here because break skips the release below
           break;
         }
       }
       release(&p->lock);
     }
-    // If no process was found (another CPU took a runnable process
-    // between the two passes), we simply hold a new lottery.
+    // no winner found (multi-CPU race): just draw again
   }
 }
 
