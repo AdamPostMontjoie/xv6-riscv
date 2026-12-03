@@ -15,6 +15,7 @@ run(int mixed)
   char token = 'x';
   int end = uptime() + 30;
 
+  // Hold the workers here until all three have been forked.
   pipe(gate);
   for (i = 0; i < WORKERS; i++) {
     pid = fork();
