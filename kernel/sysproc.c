@@ -45,6 +45,14 @@ sys_waitstats(void)
 }
 
 uint64
+sys_settickets(void)
+{
+  int n;
+  argint(0, &n);
+  return ksettickets(n);
+}
+
+uint64
 sys_sbrk(void)
 {
   uint64 addr;
