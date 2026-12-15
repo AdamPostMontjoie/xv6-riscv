@@ -22,6 +22,7 @@ static struct proc *ready_queues[NQUEUE][NPROC];
 static struct proc **queue_first[NQUEUE]; // Next slot to remove.
 static struct proc **queue_last[NQUEUE];  // Next slot to fill.
 static int queue_count[NQUEUE];
+static struct spinlock queue_lock;
 
 struct proc *initproc;
 
@@ -32,6 +33,7 @@ extern void forkret(void);
 static void freeproc(struct proc *p);
 void interval_boost(void);
 
+// helpers assume queue_lock held by caller
 int
 queue_empty(int level)
 {
@@ -140,6 +142,7 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  initlock(&queue_lock, "queue");
   for (i = 0; i < NQUEUE; i++) {
     queue_first[i] = ready_queues[i];
     queue_last[i] = ready_queues[i];
@@ -332,7 +335,9 @@ userinit(void)
   p->cwd = namei("/");
 
   setstate(p, RUNNABLE);
+  acquire(&queue_lock);
   enqueue(p->level, p);
+  release(&queue_lock);
 
   release(&p->lock);
 }
@@ -406,7 +411,9 @@ kfork(void)
 
   acquire(&np->lock);
   setstate(np, RUNNABLE);
+  acquire(&queue_lock);
   enqueue(np->level, np);
+  release(&queue_lock);
   release(&np->lock);
 
   return pid;
@@ -597,23 +604,32 @@ scheduler(void)
     intr_on();
     intr_off();
 
-    if ((uint)(ticks - last_boost) >= BOOST_INTERVAL) {
+    if (cpuid() == 0 && (uint)(ticks - last_boost) >= BOOST_INTERVAL) {
       interval_boost();
       last_boost = ticks;
     }
 
     int found = 0;
     // Pick the highest nonempty queue.
+    acquire(&queue_lock);
     for (level = 0; level < NQUEUE; level++) {
       if (queue_empty(level))
         continue;
       p = dequeue(level);
+      found = 1;
+      break;
+    }
+    release(&queue_lock);
+
+    if (found) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
         // Count lower-priority processes at the first run.
         if (!p->has_started) {
+          acquire(&queue_lock);
           for (int lower = p->level + 1; lower < NQUEUE; lower++)
             p->stats.lower_ready_at_first_run += queue_count[lower];
+          release(&queue_lock);
         }
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
@@ -629,12 +645,13 @@ scheduler(void)
         // It should have changed its p->state before coming back.
         c->proc = 0;
         // Put runnable processes back in their queue.
-        if (p->state == RUNNABLE)
+        if (p->state == RUNNABLE) {
+          acquire(&queue_lock);
           enqueue(p->level, p);
-        found = 1;
+          release(&queue_lock);
+        }
       }
       release(&p->lock);
-      break;
     }
     if (found == 0) {
       // nothing to run; stop running on this core until an interrupt.
@@ -674,16 +691,21 @@ interval_boost(void)
 {
   struct proc *p;
   int level;
-  int count = queue_count[0];
+  int count;
+
+  // Lock processes before the queues.
+  for (p = proc; p < &proc[NPROC]; p++)
+    acquire(&p->lock);
+
+  acquire(&queue_lock);
+  count = queue_count[0];
 
   for (p = proc; p < &proc[NPROC]; p++) {
-    acquire(&p->lock);
-    if (p->state == RUNNABLE || p->state == SLEEPING) {
+    if (p->state == RUNNABLE || p->state == SLEEPING || p->state == RUNNING) {
       p->stats.boosts++;
       p->level = 0;
       p->ticks_used = 0;
     }
-    release(&p->lock);
   }
 
   // Move the lowest queue first.
@@ -700,6 +722,10 @@ interval_boost(void)
     enqueue(0, p);
     count--;
   }
+
+  release(&queue_lock);
+  for (p = proc; p < &proc[NPROC]; p++)
+    release(&p->lock);
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -821,7 +847,9 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         setstate(p, RUNNABLE);
+        acquire(&queue_lock);
         enqueue(p->level, p);
+        release(&queue_lock);
       }
     }
     release(&p->lock);
@@ -846,7 +874,9 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         setstate(p, RUNNABLE);
+        acquire(&queue_lock);
         enqueue(p->level, p);
+        release(&queue_lock);
       }
       release(&p->lock);
       return 0;
