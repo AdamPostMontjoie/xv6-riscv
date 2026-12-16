@@ -159,6 +159,7 @@ found:
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = r_time();
   p->has_started = 0;
+  p->tickets = DEFAULT_TICKETS;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -205,6 +206,7 @@ freeproc(struct proc *p)
   memset(&p->stats, 0, sizeof(p->stats));
   p->last_transition = 0;
   p->has_started = 0;
+  p->tickets = 0;
   p->state = UNUSED;
 }
 
@@ -326,6 +328,9 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+
+  // child inherits the parent's tickets
+  np->tickets = p->tickets;
 
   pid = np->pid;
 
@@ -502,13 +507,38 @@ kwaitstats(uint64 addr)
   }
 }
 
-// Per-CPU process scheduler.
-// Each CPU calls scheduler() after setting itself up.
-// Scheduler never returns.  It loops, doing:
-//  - choose a process to run.
-//  - swtch to start running that process.
-//  - eventually that process transfers control
-//    via swtch back to the scheduler.
+// settickets(n): set the caller's tickets. Returns -1 if n is out of range.
+int
+ksettickets(int n)
+{
+  struct proc *p = myproc();
+
+  if (n < 1 || n > MAX_TICKETS)
+    return -1;
+  acquire(&p->lock);
+  p->tickets = n;
+  release(&p->lock);
+  return 0;
+}
+
+// xorshift64 random number generator.
+// Fixed seed so test results are repeatable.
+static uint64 lottery_state = 0x2545F4914F6CDD1DULL;
+
+static uint64
+lottery_rand(void)
+{
+  uint64 x = lottery_state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  lottery_state = x;
+  return x;
+}
+
+// Lottery scheduler: add up the tickets of RUNNABLE procs,
+// draw a random ticket, and run the proc that owns it.
+// A proc with t tickets wins with probability t / total.
 void
 scheduler(void)
 {
@@ -517,39 +547,53 @@ scheduler(void)
 
   c->proc = 0;
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
+    // briefly enable interrupts so devices can wake up waiting procs
     intr_on();
     intr_off();
 
-    int found = 0;
+    // Pass 1: total tickets of all RUNNABLE procs.
+    uint64 total = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE)
+        total += p->tickets;
+      release(&p->lock);
+    }
+
+    if (total == 0) {
+      // nothing to run: wait for an interrupt
+      asm volatile("wfi");
+      continue;
+    }
+
+    // pick a winning ticket from 0 to total-1
+    uint64 winner = lottery_rand() % total;
+
+    // Pass 2: the first proc whose running total passes
+    // the winner owns that ticket (e.g. 30/20/10 -> 0-29, 30-49, 50-59).
+    uint64 counter = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        setstate(p, RUNNING);
-        c->proc = p;
-        swtch(&c->context, &p->context);
+        counter += p->tickets;
+        if (counter > winner) {
+          // run the winner until it gives up the CPU
+          setstate(p, RUNNING);
+          c->proc = p;
+          swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+          // Don't re-enable interrupts on release.
+          mycpu()->intena = 0;
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+          // process is done running for now
+          c->proc = 0;
+          release(&p->lock); // release here because break skips the release below
+          break;
+        }
       }
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
-    }
+    // no winner found (multi-CPU race): just draw again
   }
 }
 
@@ -781,7 +825,7 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s tickets=%d", p->pid, state, p->name, p->tickets);
     printk("\n");
   }
 }
