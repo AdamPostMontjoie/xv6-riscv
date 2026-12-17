@@ -3,7 +3,7 @@
 #include "kernel/procstats.h"
 #include "user/user.h"
 
-#define NCHILD 3
+#define NCHILD 10
 #define LONG_WORK 600000000
 #define SHORT_WORK 30000000
 #define NBURST 12
@@ -90,7 +90,8 @@ cpu_experiment(void)
   int pid;
   int pids[NCHILD];
   struct proc_stats stats[NCHILD];
-  char *roles[NCHILD] = {"cpu", "cpu", "cpu"};
+  char *roles[NCHILD] = {"cpu", "cpu", "cpu", "cpu", "cpu",
+                        "cpu", "cpu", "cpu", "cpu", "cpu"};
 
   printf("CPU-bound experiment\n");
 
@@ -118,11 +119,12 @@ mixed_experiment(void)
   int pid;
   int pids[NCHILD];
   struct proc_stats stats[NCHILD];
-  char *roles[NCHILD] = {"cpu", "cpu", "sleep"};
+  char *roles[NCHILD] = {"cpu", "cpu", "cpu", "cpu", "cpu",
+                        "cpu", "cpu", "cpu", "cpu", "sleep"};
 
   printf("CPU and sleeping experiment\n");
 
-  // fork two long CPU workers and one worker that pauses between bursts.
+  // fork nine long CPU workers and one worker that pauses between bursts.
   for (i = 0; i < NCHILD; i++) {
     pid = fork();
     if (pid < 0) {
@@ -155,10 +157,11 @@ arrival_experiment(void)
   int unfinished = 0;
   int pids[NCHILD];
   struct proc_stats stats[NCHILD];
-  char *roles[NCHILD] = {"cpu", "cpu", "short"};
+  char *roles[NCHILD] = {"cpu", "cpu", "cpu", "cpu", "cpu",
+                        "cpu", "cpu", "cpu", "cpu", "short"};
 
   printf("Late short-job experiment\n");
-  // create 2 long workers
+  // create 9 long workers
   for (i = 0; i < NCHILD - 1; i++) {
     pid = fork();
     if (pid < 0) {
